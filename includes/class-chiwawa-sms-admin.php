@@ -10,6 +10,22 @@ class Chiwawa_SMS_Admin
     {
         add_action('admin_menu', [$this, 'register_menus']);
         add_action('admin_init', [$this, 'register_settings']);
+        add_action('admin_enqueue_scripts', [$this, 'enqueue_assets']);
+    }
+
+    public function enqueue_assets(string $hook_suffix): void
+    {
+        if ($hook_suffix !== 'toplevel_page_chiwawa-sms') {
+            return;
+        }
+
+        wp_enqueue_script(
+            'chiwawa-sms-admin',
+            CHIWAWA_SMS_URL . 'assets/js/admin.js',
+            [],
+            CHIWAWA_SMS_VERSION,
+            true
+        );
     }
 
     public function register_menus(): void
@@ -59,14 +75,21 @@ class Chiwawa_SMS_Admin
 
     public function sanitize_settings($input): array
     {
+        if (!is_array($input)) {
+            $input = [];
+        }
+
+        $allowed_statuses = ['processing', 'completed', 'on-hold', 'cancelled', 'refunded'];
+        $raw_statuses = isset($input['wc_statuses']) && is_array($input['wc_statuses'])
+            ? array_map('sanitize_text_field', $input['wc_statuses'])
+            : ['processing', 'completed'];
+
         $clean = [];
         $clean['api_base_url']   = esc_url_raw(trim((string) ($input['api_base_url'] ?? Chiwawa_SMS_API::DEFAULT_BASE_URL)));
         $clean['api_key']        = sanitize_text_field(trim((string) ($input['api_key'] ?? '')));
         $clean['default_sender'] = substr(sanitize_text_field(trim((string) ($input['default_sender'] ?? ''))), 0, 11);
         $clean['wc_enabled']     = !empty($input['wc_enabled']) ? 1 : 0;
-        $clean['wc_statuses']    = isset($input['wc_statuses']) && is_array($input['wc_statuses'])
-            ? array_map('sanitize_text_field', $input['wc_statuses'])
-            : ['processing', 'completed'];
+        $clean['wc_statuses']    = array_values(array_intersect($raw_statuses, $allowed_statuses));
         $clean['wc_template']    = sanitize_textarea_field((string) ($input['wc_template'] ?? 'Hi {first_name}, your order #{order_id} at {site_name} is now {status}. Total: {total}.'));
 
         return $clean;
@@ -84,13 +107,20 @@ class Chiwawa_SMS_Admin
         $notice_type = 'success';
 
         // Handle SMS Send POST
-        if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['chiwawa_send_nonce']) && wp_verify_nonce($_POST['chiwawa_send_nonce'], 'chiwawa_send_sms')) {
-            $recipients = sanitize_textarea_field(wp_unslash($_POST['recipients'] ?? ''));
-            $message = sanitize_textarea_field(wp_unslash($_POST['message'] ?? ''));
-            $sender = sanitize_text_field(wp_unslash($_POST['sender_name'] ?? ''));
-            $channel = sanitize_text_field(wp_unslash($_POST['channel'] ?? 'sms'));
+        if (
+            isset($_SERVER['REQUEST_METHOD'], $_POST['chiwawa_send_nonce'])
+            && 'POST' === sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD']))
+            && wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['chiwawa_send_nonce'])), 'chiwawa_send_sms')
+        ) {
+            $recipients = isset($_POST['recipients']) ? sanitize_textarea_field(wp_unslash($_POST['recipients'])) : '';
+            $message = isset($_POST['message']) ? sanitize_textarea_field(wp_unslash($_POST['message'])) : '';
+            $sender = isset($_POST['sender_name']) ? sanitize_text_field(wp_unslash($_POST['sender_name'])) : '';
+            $channel = isset($_POST['channel']) ? sanitize_text_field(wp_unslash($_POST['channel'])) : 'sms';
+            if (!in_array($channel, ['sms', 'whatsapp'], true)) {
+                $channel = 'sms';
+            }
             $is_scheduled = !empty($_POST['is_scheduled']);
-            $scheduled_date = sanitize_text_field(wp_unslash($_POST['scheduled_date'] ?? ''));
+            $scheduled_date = isset($_POST['scheduled_date']) ? sanitize_text_field(wp_unslash($_POST['scheduled_date'])) : '';
 
             $res = $api->send_sms($recipients, $message, $sender, $is_scheduled, $scheduled_date, $channel);
             if (is_wp_error($res)) {
@@ -109,10 +139,19 @@ class Chiwawa_SMS_Admin
         $senders_res = !empty($options['api_key']) ? $api->get_senders() : null;
 
         $wp_phones = [];
-        if (isset($_GET['load_wp_phones'])) {
+        if (
+            isset($_GET['load_wp_phones'], $_GET['chiwawa_phones_nonce'])
+            && wp_verify_nonce(sanitize_text_field(wp_unslash($_GET['chiwawa_phones_nonce'])), 'chiwawa_load_phones')
+        ) {
             global $wpdb;
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
             $phones = $wpdb->get_col(
-                "SELECT DISTINCT meta_value FROM {$wpdb->usermeta} WHERE meta_key IN ('billing_phone', 'phone') AND meta_value != '' LIMIT 500"
+                $wpdb->prepare(
+                    "SELECT DISTINCT meta_value FROM {$wpdb->usermeta} WHERE meta_key IN (%s, %s) AND meta_value != '' LIMIT %d",
+                    'billing_phone',
+                    'phone',
+                    500
+                )
             );
             if (is_array($phones)) {
                 $wp_phones = array_filter(array_map('trim', $phones));
@@ -175,7 +214,7 @@ class Chiwawa_SMS_Admin
                             <th scope="row"><label for="cw-sender"><?php esc_html_e('Sender ID', 'chiwawa-sms'); ?></label></th>
                             <td>
                                 <select name="sender_name" id="cw-sender" class="regular-text">
-                                    <option value=""><?php echo esc_html($options['default_sender'] ?: __('Default System Sender', 'chiwawa-sms')); ?></option>
+                                    <option value=""><?php echo esc_html(!empty($options['default_sender']) ? $options['default_sender'] : __('Default System Sender', 'chiwawa-sms')); ?></option>
                                     <?php
                                     if (is_array($senders_res) && !empty($senders_res['approved_senders'])) {
                                         foreach ($senders_res['approved_senders'] as $s) {
@@ -204,14 +243,14 @@ class Chiwawa_SMS_Admin
                                 <textarea name="recipients" id="cw-recipients" rows="4" class="large-text code" placeholder="255712345678, 0712345679 (comma or newline separated)" required><?php echo esc_textarea(implode("\n", $wp_phones)); ?></textarea>
                                 <p class="description">
                                     <?php esc_html_e('Enter phone numbers separated by commas or new lines.', 'chiwawa-sms'); ?>
-                                    <a href="<?php echo esc_url(admin_url('admin.php?page=chiwawa-sms&load_wp_phones=1')); ?>" class="button button-small" style="margin-left:6px;"><?php esc_html_e('Load WordPress/WooCommerce Customer Phones', 'chiwawa-sms'); ?></a>
+                                    <a href="<?php echo esc_url(wp_nonce_url(admin_url('admin.php?page=chiwawa-sms&load_wp_phones=1'), 'chiwawa_load_phones', 'chiwawa_phones_nonce')); ?>" class="button button-small" style="margin-left:6px;"><?php esc_html_e('Load WordPress/WooCommerce Customer Phones', 'chiwawa-sms'); ?></a>
                                 </p>
                             </td>
                         </tr>
                         <tr>
                             <th scope="row"><label for="cw-message"><?php esc_html_e('Message', 'chiwawa-sms'); ?></label></th>
                             <td>
-                                <textarea name="message" id="cw-message" rows="5" class="large-text" placeholder="<?php esc_attr_e('Type your SMS message here...', 'chiwawa-sms'); ?>" oninput="cwUpdateCounter()" required></textarea>
+                                <textarea name="message" id="cw-message" rows="5" class="large-text" placeholder="<?php esc_attr_e('Type your SMS message here...', 'chiwawa-sms'); ?>" required></textarea>
                                 <p class="description" id="cw-counter">GSM-7 &bull; 0 chars &bull; 1 segment</p>
                             </td>
                         </tr>
@@ -219,7 +258,7 @@ class Chiwawa_SMS_Admin
                             <th scope="row"><?php esc_html_e('Schedule', 'chiwawa-sms'); ?></th>
                             <td>
                                 <label>
-                                    <input type="checkbox" name="is_scheduled" value="1" onchange="document.getElementById('cw-sched-wrap').style.display = this.checked ? 'block' : 'none';">
+                                    <input type="checkbox" name="is_scheduled" id="cw-is-scheduled" value="1">
                                     <?php esc_html_e('Schedule for later', 'chiwawa-sms'); ?>
                                 </label>
                                 <div id="cw-sched-wrap" style="display:none; margin-top:8px;">
@@ -237,18 +276,6 @@ class Chiwawa_SMS_Admin
                 </form>
             </div>
         </div>
-
-        <script>
-        function cwUpdateCounter() {
-            const val = document.getElementById('cw-message').value || '';
-            const isAscii = !/[^\x00-\x7F]/.test(val);
-            const len = val.length;
-            const single = isAscii ? 160 : 70;
-            const multi = isAscii ? 153 : 63;
-            const seg = len === 0 ? 1 : (len <= single ? 1 : Math.ceil(len / multi));
-            document.getElementById('cw-counter').textContent = (isAscii ? 'GSM-7' : 'Unicode') + ' • ' + len + ' chars • ' + seg + ' segment' + (seg > 1 ? 's' : '');
-        }
-        </script>
         <?php
     }
 
@@ -258,8 +285,18 @@ class Chiwawa_SMS_Admin
             return;
         }
 
-        $page = max(1, (int) ($_GET['paged'] ?? 1));
-        $status = sanitize_text_field((string) ($_GET['status'] ?? ''));
+        $page = 1;
+        $status = '';
+        if (
+            isset($_GET['chiwawa_logs_nonce'])
+            && wp_verify_nonce(sanitize_text_field(wp_unslash($_GET['chiwawa_logs_nonce'])), 'chiwawa_logs_filter')
+        ) {
+            $page = isset($_GET['paged']) ? max(1, absint(wp_unslash($_GET['paged']))) : 1;
+            $status = isset($_GET['status']) ? sanitize_text_field(wp_unslash($_GET['status'])) : '';
+            if (!in_array($status, ['', 'delivered', 'sent', 'pending', 'scheduled', 'failed'], true)) {
+                $status = '';
+            }
+        }
         $api = new Chiwawa_SMS_API();
         $res = $api->get_messages($page, 20, $status);
         ?>
@@ -268,6 +305,7 @@ class Chiwawa_SMS_Admin
 
             <form method="get" style="margin:12px 0;">
                 <input type="hidden" name="page" value="chiwawa-sms-logs">
+                <?php wp_nonce_field('chiwawa_logs_filter', 'chiwawa_logs_nonce', false); ?>
                 <select name="status">
                     <option value=""><?php esc_html_e('All Statuses', 'chiwawa-sms'); ?></option>
                     <?php foreach (['delivered', 'sent', 'pending', 'scheduled', 'failed'] as $st) : ?>
@@ -297,12 +335,12 @@ class Chiwawa_SMS_Admin
                         <?php else : ?>
                             <?php foreach ($res['list'] as $m) : ?>
                                 <tr>
-                                    <td><strong><?php echo esc_html($m['sender_name'] ?: 'Default'); ?></strong></td>
-                                    <td><code><?php echo esc_html($m['recipient']); ?></code></td>
-                                    <td><?php echo esc_html($m['content']); ?></td>
+                                    <td><strong><?php echo esc_html(($m['sender_name'] ?? '') ?: 'Default'); ?></strong></td>
+                                    <td><code><?php echo esc_html($m['recipient'] ?? ''); ?></code></td>
+                                    <td><?php echo esc_html($m['content'] ?? ''); ?></td>
                                     <td><?php echo esc_html((string) ($m['credits_used'] ?? 1)); ?></td>
-                                    <td><strong><?php echo esc_html($m['status']); ?></strong></td>
-                                    <td><?php echo esc_html($m['created_at']); ?></td>
+                                    <td><strong><?php echo esc_html($m['status'] ?? ''); ?></strong></td>
+                                    <td><?php echo esc_html($m['created_at'] ?? ''); ?></td>
                                 </tr>
                             <?php endforeach; ?>
                         <?php endif; ?>
@@ -316,7 +354,7 @@ class Chiwawa_SMS_Admin
                     <div class="tablenav bottom">
                         <div class="tablenav-pages">
                             <?php if ($page > 1) : ?>
-                                <a class="button" href="<?php echo esc_url(add_query_arg(['paged' => $page - 1, 'status' => $status])); ?>">&laquo; <?php esc_html_e('Previous', 'chiwawa-sms'); ?></a>
+                                <a class="button" href="<?php echo esc_url(wp_nonce_url(add_query_arg(['paged' => $page - 1, 'status' => $status]), 'chiwawa_logs_filter', 'chiwawa_logs_nonce')); ?>">&laquo; <?php esc_html_e('Previous', 'chiwawa-sms'); ?></a>
                             <?php endif; ?>
                             <span style="margin:0 8px;">
                                 <?php
@@ -325,7 +363,7 @@ class Chiwawa_SMS_Admin
                                 ?>
                             </span>
                             <?php if ($page < $total_pages) : ?>
-                                <a class="button" href="<?php echo esc_url(add_query_arg(['paged' => $page + 1, 'status' => $status])); ?>"><?php esc_html_e('Next', 'chiwawa-sms'); ?> &raquo;</a>
+                                <a class="button" href="<?php echo esc_url(wp_nonce_url(add_query_arg(['paged' => $page + 1, 'status' => $status]), 'chiwawa_logs_filter', 'chiwawa_logs_nonce')); ?>"><?php esc_html_e('Next', 'chiwawa-sms'); ?> &raquo;</a>
                             <?php endif; ?>
                         </div>
                     </div>
